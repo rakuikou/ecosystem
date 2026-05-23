@@ -47,6 +47,8 @@ class BaseBeing:
 class Plant(BaseBeing):
     species_hint: int = 0
     generation: int = 0
+    habitat: str = "land"  # land | water
+    dormancy_left: float = 0.0
 
 
 @dataclass
@@ -58,6 +60,7 @@ class Animal(BaseBeing):
     brain_weights: List[float] = field(default_factory=list)
     brain: NeuralBrain | None = None
     generation: int = 0
+    habitat: str = "land"  # land | amphibious | water
 
     def ensure_brain(self) -> None:
         if self.brain is None:

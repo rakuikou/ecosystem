@@ -10,7 +10,7 @@ MAX_LAYERS = 3
 MAX_NEURONS = 5
 MAX_SENSE_TARGETS = 10
 PER_TARGET_FEATURES = 6
-SELF_FEATURES = 3
+SELF_FEATURES = 12
 INPUT_DIM = MAX_SENSE_TARGETS * PER_TARGET_FEATURES + SELF_FEATURES
 OUTPUT_DIM = 4
 
@@ -32,19 +32,22 @@ class GeneSpec:
 
 
 PLANT_GENE_SPECS: Dict[str, GeneSpec] = {
-    "max_energy": GeneSpec(101.0, 260.0),
+    "max_energy": GeneSpec(200.0, 320.0),
     "growth_speed": GeneSpec(2.0, 80.0),
     "mature_ratio": GeneSpec(0.3, 0.95),
     "mate_range": GeneSpec(12.0, 180.0),
     "seed_count": GeneSpec(1.0, 10.0),
     "repro_cooldown": GeneSpec(0.2, 18.0),
     "repro_m": GeneSpec(1.05, 8.0),
-    "seed_spread": GeneSpec(5.0, 120.0),
+    "seed_spread": GeneSpec(5.0, 600.0),
+    "lifespan": GeneSpec(120.0, 1200.0),
+    "dormancy_seconds": GeneSpec(5.0, 300.0),
+    "habitat_bias": GeneSpec(0.0, 1.0, for_similarity=False),
 }
 
 ANIMAL_GENE_SPECS: Dict[str, GeneSpec] = {
     "max_energy": GeneSpec(20.0, 320.0),
-    "lifespan": GeneSpec(20.0, 600.0),
+    "lifespan": GeneSpec(120.0, 1200.0),
     "max_speed": GeneSpec(6.0, 120.0),
     "accel": GeneSpec(5.0, 130.0),
     "turn_rate": GeneSpec(0.3, 8.5),
@@ -62,6 +65,7 @@ ANIMAL_GENE_SPECS: Dict[str, GeneSpec] = {
     "nn_n1": GeneSpec(1.0, 5.0),
     "nn_n2": GeneSpec(1.0, 5.0),
     "nn_n3": GeneSpec(1.0, 5.0),
+    "habitat_bias": GeneSpec(0.0, 1.0, for_similarity=False),
 }
 
 
@@ -84,7 +88,9 @@ def _mutate_additive(base: float, spec: GeneSpec, rng: random.Random, mutate_cha
 def _combine_numeric_genes(a: Dict[str, float], b: Dict[str, float], specs: Dict[str, GeneSpec], rng: random.Random, mutate_chance: float) -> Dict[str, float]:
     out: Dict[str, float] = {}
     for k, spec in specs.items():
-        avg = (a[k] + b[k]) * 0.5
+        av = a.get(k, (spec.lo + spec.hi) * 0.5)
+        bv = b.get(k, (spec.lo + spec.hi) * 0.5)
+        avg = (av + bv) * 0.5
         out[k] = _mutate_additive(avg, spec, rng, mutate_chance)
     return out
 
@@ -95,7 +101,9 @@ def _species_similarity(a: Dict[str, float], b: Dict[str, float], specs: Dict[st
         if not spec.for_similarity:
             continue
         span = max(1e-9, spec.span)
-        diff = abs(a[k] - b[k])
+        av = a.get(k, (spec.lo + spec.hi) * 0.5)
+        bv = b.get(k, (spec.lo + spec.hi) * 0.5)
+        diff = abs(av - bv)
         sims.append(max(0.0, 1.0 - diff / span))
     if not sims:
         return 1.0
@@ -103,10 +111,25 @@ def _species_similarity(a: Dict[str, float], b: Dict[str, float], specs: Dict[st
 
 
 def is_same_species_plant(a: Dict[str, float], b: Dict[str, float]) -> bool:
+    # Habitat is a hard species boundary for plants (land vs water).
+    ha = "water" if a.get("habitat_bias", 0.0) >= 0.5 else "land"
+    hb = "water" if b.get("habitat_bias", 0.0) >= 0.5 else "land"
+    if ha != hb:
+        return False
     return _species_similarity(a, b, PLANT_GENE_SPECS) > 0.75
 
 
 def is_same_species_animal(a: Dict[str, float], b: Dict[str, float]) -> bool:
+    # Same ecological type is required for species counting.
+    def animal_h(g: Dict[str, float]) -> str:
+        v = g.get("habitat_bias", 0.0)
+        if v < 0.34:
+            return "land"
+        if v < 0.67:
+            return "amphibious"
+        return "water"
+    if animal_h(a) != animal_h(b):
+        return False
     return _species_similarity(a, b, ANIMAL_GENE_SPECS) > 0.75
 
 

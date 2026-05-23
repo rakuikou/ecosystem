@@ -16,6 +16,18 @@ class WorldConfig:
     max_plants: int
     max_animals: int
     weak_cull: bool = False
+    land_tile_size: int = 32
+    fertility_regen_per_sec: float = 0.2
+    plant_fertility_cost_per_sec: float = 1.4
+    dead_plant_fertility_gain: float = 4.0
+    dead_animal_fertility_gain: float = 16.0
+    plant_density_fertility_factor: float = 0.25
+    animal_energy_drain_factor: float = 0.72
+    amphibious_energy_multiplier: float = 1.2
+    attack_cooldown_factor: float = 1.0
+    plant_no_growth_energy_drain_per_sec: float = 0.22
+    min_plant_floor_ratio: float = 0.55
+    plant_reseed_per_step: int = 4
 
 
 @dataclass
@@ -58,6 +70,18 @@ def load_config(path: str | Path) -> SimulationConfig:
     world_raw.setdefault("max_plants", 1000)
     world_raw.setdefault("max_animals", 500)
     world_raw.setdefault("weak_cull", False)
+    world_raw.setdefault("land_tile_size", 32)
+    world_raw.setdefault("fertility_regen_per_sec", 0.2)
+    world_raw.setdefault("plant_fertility_cost_per_sec", 1.4)
+    world_raw.setdefault("dead_plant_fertility_gain", 4.0)
+    world_raw.setdefault("dead_animal_fertility_gain", 16.0)
+    world_raw.setdefault("plant_density_fertility_factor", 0.25)
+    world_raw.setdefault("animal_energy_drain_factor", 0.72)
+    world_raw.setdefault("amphibious_energy_multiplier", 1.2)
+    world_raw.setdefault("attack_cooldown_factor", 1.0)
+    world_raw.setdefault("plant_no_growth_energy_drain_per_sec", 0.22)
+    world_raw.setdefault("min_plant_floor_ratio", 0.55)
+    world_raw.setdefault("plant_reseed_per_step", 4)
 
     return SimulationConfig(
         seed=int(raw["seed"]),

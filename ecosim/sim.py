@@ -18,6 +18,7 @@ from .genetics import (
     combine_plant_genes,
     is_same_species_animal,
     is_same_species_plant,
+    nn_weight_count,
     random_animal_genes,
     random_animal_nn_weights,
     random_plant_genes,
@@ -31,8 +32,8 @@ class DeathStats:
 
 
 class Simulation:
-    SAVE_VERSION = 2
-    MAX_AGE_SECONDS = 600.0
+    SAVE_VERSION = 3
+    MAX_AGE_SECONDS = 1800.0
 
     def __init__(self, cfg: SimulationConfig):
         self.cfg = cfg
@@ -54,6 +55,14 @@ class Simulation:
         self._animal_grid: dict[tuple[int, int], list[Animal]] = {}
         self._cell_size = 22.0
 
+        self.land_tile_size = max(8, int(cfg.world.land_tile_size))
+        self.land_cols = max(1, int(math.ceil(self.world_w / self.land_tile_size)))
+        self.land_rows = max(1, int(math.ceil(self.world_h / self.land_tile_size)))
+        self.fertility_max = 100.0
+        self.fertility_grid: list[list[float]] = []
+        self.water_type_grid: list[list[int]] = []  # 0 land, 1 shallow, 2 deep
+
+        self._init_landscape()
         self._init_world()
 
     def _new_id(self) -> int:
@@ -61,8 +70,177 @@ class Simulation:
         self.next_id += 1
         return nid
 
+    def _init_landscape(self) -> None:
+        self.fertility_grid = [[self.rng.uniform(35.0, 75.0) for _ in range(self.land_cols)] for _ in range(self.land_rows)]
+        self.water_type_grid = [[0 for _ in range(self.land_cols)] for _ in range(self.land_rows)]
+
+        # Build a smoother height field with continental slope: inland higher, coast lower.
+        heights = [[0.0 for _ in range(self.land_cols)] for _ in range(self.land_rows)]
+        for y in range(self.land_rows):
+            for x in range(self.land_cols):
+                coast = x / max(1, self.land_cols - 1)
+                # Wavy shoreline baseline avoids straight north-south coasts.
+                shore_wave = 0.14 * math.sin((y / max(1, self.land_rows - 1)) * math.tau * 1.25 + 0.9)
+                shore_wave += 0.09 * math.sin((y / max(1, self.land_rows - 1)) * math.tau * 2.8 + 2.2)
+                shore_wave += 0.05 * math.sin((y / max(1, self.land_rows - 1)) * math.tau * 5.4 + 0.4)
+                coastal_offset = coast + shore_wave
+                h = (1.0 - coastal_offset) * 0.60 + self.rng.random() * 0.26
+                heights[y][x] = h
+
+        # Box-blur smoothing (cheap value-noise style), wrapped on both X and Y for seamless tiling.
+        for _ in range(4):
+            nxt = [[0.0 for _ in range(self.land_cols)] for _ in range(self.land_rows)]
+            for y in range(self.land_rows):
+                for x in range(self.land_cols):
+                    s = 0.0
+                    c = 0
+                    for oy in (-1, 0, 1):
+                        yy = (y + oy) % self.land_rows
+                        for ox in (-1, 0, 1):
+                            xx = (x + ox) % self.land_cols
+                            s += heights[yy][xx]
+                            c += 1
+                    nxt[y][x] = s / max(1, c)
+            heights = nxt
+
+        sea_level = 0.315
+        shallow_band = 0.14
+
+        # Ocean from sea level.
+        for y in range(self.land_rows):
+            for x in range(self.land_cols):
+                h = heights[y][x]
+                if h <= sea_level:
+                    self.water_type_grid[y][x] = 2
+                elif h <= sea_level + shallow_band:
+                    self.water_type_grid[y][x] = 1
+
+        # Smooth coast transition: where deep and land touch directly, insert shallow band.
+        to_shallow: list[tuple[int, int]] = []
+        for y in range(self.land_rows):
+            for x in range(self.land_cols):
+                if self.water_type_grid[y][x] != 0:
+                    continue
+                near_deep = False
+                for oy in (-1, 0, 1):
+                    for ox in (-1, 0, 1):
+                        if ox == 0 and oy == 0:
+                            continue
+                        nx = (x + ox) % self.land_cols
+                        ny = (y + oy) % self.land_rows
+                        if self.water_type_grid[ny][nx] == 2:
+                            near_deep = True
+                            break
+                    if near_deep:
+                        break
+                if near_deep:
+                    to_shallow.append((x, y))
+        for x, y in to_shallow:
+            self.water_type_grid[y][x] = 1
+
+        # River sources: higher inland cells with branching tributaries.
+        river_count = max(8, self.land_rows // 10)
+        visited = set()
+
+        def carve_river(sx: int, sy: int, depth: int, step_budget: int) -> None:
+            x, y = sx, sy
+            steps = 0
+            while steps < step_budget:
+                steps += 1
+                cur_h = heights[y][x]
+                key = (x, y, depth)
+                if key in visited:
+                    break
+                visited.add(key)
+
+                self.water_type_grid[y][x] = max(self.water_type_grid[y][x], 2 if cur_h <= sea_level + 0.02 else 1)
+                # River banks as shallow transition.
+                for oy in (-1, 0, 1):
+                    for ox in (-1, 0, 1):
+                        nx, ny = (x + ox) % self.land_cols, (y + oy) % self.land_rows
+                        if self.water_type_grid[ny][nx] == 0 and self.rng.random() < 0.55:
+                            self.water_type_grid[ny][nx] = 1
+
+                if cur_h <= sea_level:
+                    break
+
+                # Tributary branching in upper/middle course.
+                if depth < 3 and steps > self.land_cols // 14 and self.rng.random() < (0.07 if depth == 0 else 0.045):
+                    branch_len = max(self.land_cols // 5, step_budget // 3)
+                    carve_river(x, y, depth + 1, branch_len)
+
+                best = None
+                best_score = 1e9
+                for oy in (-1, 0, 1):
+                    for ox in (-1, 0, 1):
+                        if ox == 0 and oy == 0:
+                            continue
+                        nx, ny = (x + ox) % self.land_cols, (y + oy) % self.land_rows
+                        nh = heights[ny][nx]
+                        score = nh + (0.010 if ox <= 0 else -0.008) + self.rng.uniform(-0.004, 0.004)
+                        if score < best_score:
+                            best_score = score
+                            best = (nx, ny)
+                if best is None:
+                    break
+                nx, ny = best
+                if heights[ny][nx] >= cur_h and self.rng.random() < 0.7:
+                    heights[ny][nx] = cur_h - 0.012
+                x, y = nx, ny
+
+        for _ in range(river_count):
+            sx = self.rng.randint(1, max(2, int(self.land_cols * 0.5)))
+            sy = self.rng.randint(1, self.land_rows - 2)
+            if heights[sy][sx] < sea_level + 0.2:
+                continue
+            carve_river(sx, sy, depth=0, step_budget=self.land_cols * 3)
+
+    def _tile_xy(self, x: float, y: float) -> tuple[int, int]:
+        tx = int(x // self.land_tile_size) % self.land_cols
+        ty = int(y // self.land_tile_size) % self.land_rows
+        return tx, ty
+
+    def _tile_env(self, x: float, y: float) -> str:
+        tx, ty = self._tile_xy(x, y)
+        wt = self.water_type_grid[ty][tx]
+        if wt == 0:
+            return "land"
+        if wt == 1:
+            return "shallow"
+        return "deep"
+
     def _rand_pos(self) -> tuple[float, float]:
         return self.rng.uniform(0, self.world_w), self.rng.uniform(0, self.world_h)
+
+    def _is_suitable_env_for_plant(self, habitat: str, env: str) -> bool:
+        if habitat == "land":
+            return env == "land"
+        if habitat == "water":
+            return env in ("shallow", "deep")
+        return False
+
+    def _is_suitable_env_for_animal(self, habitat: str, env: str) -> bool:
+        if habitat == "water":
+            return env in ("shallow", "deep")
+        if habitat == "land":
+            return env in ("land", "shallow")
+        if habitat == "amphibious":
+            return env in ("land", "shallow", "deep")
+        return True
+
+    def _rand_pos_for_plant_habitat(self, habitat: str) -> tuple[float, float]:
+        for _ in range(120):
+            x, y = self._rand_pos()
+            if self._is_suitable_env_for_plant(habitat, self._tile_env(x, y)):
+                return x, y
+        return self._rand_pos()
+
+    def _rand_pos_for_animal_habitat(self, habitat: str) -> tuple[float, float]:
+        for _ in range(120):
+            x, y = self._rand_pos()
+            if self._is_suitable_env_for_animal(habitat, self._tile_env(x, y)):
+                return x, y
+        return self._rand_pos()
 
     def _init_world(self) -> None:
         for _ in range(self.cfg.world.initial_plants):
@@ -76,8 +254,8 @@ class Simulation:
         if x is None or y is None:
             x, y = self._rand_pos()
         g = genes or random_plant_genes(self.rng)
-        if g["max_energy"] <= 100.0:
-            g["max_energy"] = 101.0
+        if g["max_energy"] < 200.0:
+            g["max_energy"] = 200.0
         max_e = g["max_energy"]
         p = Plant(
             id=self._new_id(),
@@ -89,10 +267,12 @@ class Simulation:
             energy=max_e * self.cfg.plant.initial_energy_factor,
             max_energy=max_e,
             age=0.0,
-            lifespan=self.MAX_AGE_SECONDS,
+            lifespan=min(max(120.0, float(g.get("lifespan", 300.0))), self.MAX_AGE_SECONDS),
             genes=g,
             color=[0, 255, 0],
             generation=0,
+            habitat="water" if g.get("habitat_bias", 0.0) >= 0.5 else "land",
+            dormancy_left=float(g.get("dormancy_seconds", 5.0)),
         )
         self.plants.append(p)
         return p
@@ -104,9 +284,25 @@ class Simulation:
             x, y = self._rand_pos()
         g = genes or random_animal_genes(self.rng)
         weights = brain_weights or random_animal_nn_weights(g, self.rng)
+        need_len = nn_weight_count(a_shape := [
+            int(max(1, min(5, round(g["nn_n1"])))),
+            *([int(max(1, min(5, round(g["nn_n2"]))))] if int(max(1, min(3, round(g["nn_layers"])))) >= 2 else []),
+            *([int(max(1, min(5, round(g["nn_n3"]))))] if int(max(1, min(3, round(g["nn_layers"])))) >= 3 else []),
+        ])
+        if len(weights) < need_len:
+            weights = [*weights, *[self.rng.uniform(-0.2, 0.2) for _ in range(need_len - len(weights))]]
+        elif len(weights) > need_len:
+            weights = weights[:need_len]
         if color is None:
             color = [self.rng.randint(1, 255), self.rng.randint(1, 255), self.rng.randint(1, 255)]
         max_e = g["max_energy"]
+        bias = g.get("habitat_bias", 0.0)
+        if bias < 0.34:
+            habitat = "land"
+        elif bias < 0.67:
+            habitat = "amphibious"
+        else:
+            habitat = "water"
         a = Animal(
             id=self._new_id(),
             type="animal",
@@ -117,21 +313,71 @@ class Simulation:
             energy=max_e * self.cfg.animal.initial_energy_factor,
             max_energy=max_e,
             age=0.0,
-            lifespan=min(float(g["lifespan"]), self.MAX_AGE_SECONDS),
+            lifespan=min(max(120.0, float(g["lifespan"])), self.MAX_AGE_SECONDS),
             genes=g,
             color=[max(1, min(255, int(c))) for c in color],
             heading=self.rng.uniform(0.0, math.tau),
             brain_weights=weights,
             generation=generation,
+            habitat=habitat,
         )
         a.ensure_brain()
         self.animals.append(a)
         return a
 
     def spawn_from_genome_spec(self, spec: dict, count_override: int | None = None) -> int:
-        kind = str(spec.get("kind", "")).lower()
+        # Accept multiple schema variants for compatibility.
+        if isinstance(spec, list):
+            if not spec:
+                raise ValueError("empty genome list")
+            spec = spec[0]
+        if not isinstance(spec, dict):
+            raise ValueError("genome spec must be an object")
+        for wrapper_key in ("genome", "spec", "data"):
+            if isinstance(spec.get(wrapper_key), dict):
+                spec = spec[wrapper_key]
+                break
+
+        if "genes" not in spec:
+            for alt in ("dna", "genetics", "genome_genes"):
+                if isinstance(spec.get(alt), dict):
+                    spec["genes"] = spec[alt]
+                    break
+        if "brain_weights" not in spec and isinstance(spec.get("weights"), list):
+            spec["brain_weights"] = spec["weights"]
+
+        raw_kind = ""
+        for k in ("kind", "type", "species_type", "类别", "物种类型"):
+            if k in spec and str(spec.get(k, "")).strip():
+                raw_kind = str(spec.get(k, "")).strip().lower()
+                break
+        kind_alias = {
+            "plant": "plant",
+            "plants": "plant",
+            "植物": "plant",
+            "animal": "animal",
+            "animals": "animal",
+            "动物": "animal",
+            "生物": "animal",
+        }
+        kind = kind_alias.get(raw_kind, "")
+        if kind not in ("plant", "animal"):
+            # Backward-compatible inference when kind is missing/invalid.
+            genes = spec.get("genes", {}) if isinstance(spec, dict) else {}
+            if isinstance(spec, dict) and ("brain_weights" in spec or "weights" in spec):
+                kind = "animal"
+            elif isinstance(genes, dict):
+                animal_keys = {"attack_plant", "attack_animal", "vision_radius", "nn_layers"}
+                plant_keys = {"growth_speed", "seed_count", "seed_spread", "dormancy_seconds"}
+                if any(k in genes for k in animal_keys):
+                    kind = "animal"
+                elif any(k in genes for k in plant_keys):
+                    kind = "plant"
         if kind not in ("plant", "animal"):
             raise ValueError("genome kind must be plant or animal")
+
+        if not isinstance(spec.get("genes"), dict):
+            raise ValueError("genome genes missing or invalid")
 
         count = count_override if count_override is not None else int(spec.get("count", 1))
         count = max(1, count)
@@ -140,7 +386,10 @@ class Simulation:
         for _ in range(count):
             if kind == "plant":
                 genes = dict(spec["genes"])
-                entity = self.add_plant(genes=genes)
+                genes.setdefault("lifespan", 300.0)
+                p_habitat = "water" if genes.get("habitat_bias", 0.0) >= 0.5 else "land"
+                px, py = self._rand_pos_for_plant_habitat(p_habitat)
+                entity = self.add_plant(x=px, y=py, genes=genes)
                 if entity is None:
                     break
                 if "energy" in spec:
@@ -150,7 +399,15 @@ class Simulation:
                 genes = dict(spec["genes"])
                 color = spec.get("color")
                 weights = spec.get("brain_weights")
-                entity = self.add_animal(genes=genes, color=color, brain_weights=weights)
+                bias = genes.get("habitat_bias", 0.0)
+                if bias < 0.34:
+                    a_habitat = "land"
+                elif bias < 0.67:
+                    a_habitat = "amphibious"
+                else:
+                    a_habitat = "water"
+                ax, ay = self._rand_pos_for_animal_habitat(a_habitat)
+                entity = self.add_animal(x=ax, y=ay, genes=genes, color=color, brain_weights=weights)
                 if entity is None:
                     break
                 if "energy" in spec:
@@ -287,19 +544,55 @@ class Simulation:
         return ratio >= e.genes["mature_ratio"] and e.repro_cd <= 0
 
     def _plant_growth_and_repro(self, dt: float) -> None:
+        # Count active plants per land tile (dormant plants do not consume fertility).
+        plant_counts: dict[tuple[int, int], int] = {}
+        for pp in self.plants:
+            if pp.dormancy_left > 0 or not pp.alive:
+                continue
+            tx, ty = self._tile_xy(pp.x, pp.y)
+            plant_counts[(tx, ty)] = plant_counts.get((tx, ty), 0) + 1
+
         newborn: list[Plant] = []
         for p in self.plants:
             p.age += dt
             p.repro_cd = max(0.0, p.repro_cd - dt)
-            gain = (p.genes["growth_speed"] / max(1e-9, p.area)) * self.control.light_intensity * dt
-            p.energy = min(p.max_energy, p.energy + gain)
+            if p.dormancy_left > 0:
+                p.dormancy_left = max(0.0, p.dormancy_left - dt)
+                continue
+
+            tile_x, tile_y = self._tile_xy(p.x, p.y)
+            env = self._tile_env(p.x, p.y)
+            fertility = self.fertility_grid[tile_y][tile_x]
+            grew = False
+
+            in_habitat = (p.habitat == "land" and env == "land") or (p.habitat == "water" and env in ("shallow", "deep"))
+            if in_habitat:
+                gain = (p.genes["growth_speed"] / max(1e-9, p.area)) * self.control.light_intensity * dt
+                local_n = plant_counts.get((tile_x, tile_y), 1)
+                density_scale = 1.0 + max(0, local_n - 1) * self.cfg.world.plant_density_fertility_factor
+                fertility_need = self.cfg.world.plant_fertility_cost_per_sec * density_scale * dt
+                if fertility <= 0.0:
+                    # No fertility: plant cannot grow.
+                    pass
+                else:
+                    fertility_taken = min(fertility, fertility_need)
+                    self.fertility_grid[tile_y][tile_x] = max(0.0, fertility - fertility_taken)
+                    growth = gain * (fertility_taken / max(1e-9, fertility_need))
+                    if growth > 0.0:
+                        p.energy = min(p.max_energy, p.energy + growth)
+                        grew = True
+
+            # Non-dormant plants lose energy if they fail to grow this tick.
+            if not grew:
+                p.energy -= self.cfg.world.plant_no_growth_energy_drain_per_sec * dt
+
             if not self._mature(p):
                 continue
 
             mate_range = p.genes["mate_range"]
             pool = [
                 other for other in self._iter_grid_near(p.x, p.y, mate_range, self._plant_grid, self._cell_size)
-                if other is not p and self._mature(other) and self._same_species_plant(p, other)
+                if other is not p and other.dormancy_left <= 0 and self._mature(other) and self._same_species_plant(p, other)
             ]
             seed_n = max(1, int(round(p.genes["seed_count"])))
             if pool:
@@ -344,6 +637,8 @@ class Simulation:
         for e in [*near_plants, *near_animals]:
             if e is a or not e.alive:
                 continue
+            if isinstance(e, Plant) and e.dormancy_left > 0:
+                continue
             dx, dy = self._torus_delta(a.x, a.y, e.x, e.y)
             d = math.hypot(dx, dy)
             if d > vis_r:
@@ -371,10 +666,43 @@ class Simulation:
         while len(values) < MAX_SENSE_TARGETS * 6:
             values.extend([0.0] * 6)
 
+        def nearest_tile(kind: str) -> tuple[float, float, float]:
+            here_x, here_y = self._tile_xy(a.x, a.y)
+            best_d2 = 1e18
+            best_dx, best_dy = 0.0, 0.0
+            max_r = 8
+            for oy in range(-max_r, max_r + 1):
+                ty = (here_y + oy) % self.land_rows
+                for ox in range(-max_r, max_r + 1):
+                    tx = (here_x + ox) % self.land_cols
+                    env = "land" if self.water_type_grid[ty][tx] == 0 else ("shallow" if self.water_type_grid[ty][tx] == 1 else "deep")
+                    if env != kind:
+                        continue
+                    dx = ox * self.land_tile_size
+                    dy = oy * self.land_tile_size
+                    d2 = dx * dx + dy * dy
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best_dx = dx
+                        best_dy = dy
+            if best_d2 >= 1e18:
+                return 0.0, 0.0, 1.0
+            dist = math.sqrt(best_d2) / max(1.0, max(self.world_w, self.world_h))
+            ang = math.atan2(best_dy, best_dx) if best_d2 > 0 else 0.0
+            rel = (ang - a.heading + math.pi) % (2 * math.pi) - math.pi
+            return math.sin(rel), math.cos(rel), min(1.0, dist)
+
+        land_s, land_c, land_d = nearest_tile("land")
+        sh_s, sh_c, sh_d = nearest_tile("shallow")
+        dp_s, dp_c, dp_d = nearest_tile("deep")
+
         values.extend([
             a.speed / max(1.0, a.genes["max_speed"]),
             a.age / max(1.0, a.lifespan),
             a.energy / max(1e-9, a.max_energy),
+            land_s, land_c, land_d,
+            sh_s, sh_c, sh_d,
+            dp_s, dp_c, dp_d,
         ])
 
         if len(values) < INPUT_DIM:
@@ -423,7 +751,7 @@ class Simulation:
                     best_d = d
         return best
 
-    def _animal_control_and_energy(self, a: Animal, dt: float) -> tuple[bool, bool]:
+    def _animal_control_and_energy(self, a: Animal, dt: float) -> bool:
         a.age += dt
         a.attack_cd = max(0.0, a.attack_cd - dt)
         a.repro_cd = max(0.0, a.repro_cd - dt)
@@ -432,21 +760,34 @@ class Simulation:
         out = a.brain.forward(self._collect_vision_inputs(a))
         throttle = max(-1.0, min(1.0, out[0]))
         turn = max(-1.0, min(1.0, out[1]))
-        want_attack = out[2] > 0.15
         want_repro = out[3] > 0.3
 
-        if want_attack:
-            target = self._nearest_attack_target_in_front(a)
-            if target is not None:
-                dx, dy = self._torus_delta(a.x, a.y, target.x, target.y)
-                desired = math.atan2(dy, dx)
-                rel = (desired - a.heading + math.pi) % (2 * math.pi) - math.pi
-                max_turn = a.genes["turn_rate"] * dt
-                a.heading += max(-max_turn, min(max_turn, rel))
-
         a.heading += turn * a.genes["turn_rate"] * dt
-        ax = math.cos(a.heading) * a.genes["accel"] * throttle
-        ay = math.sin(a.heading) * a.genes["accel"] * throttle
+        env = self._tile_env(a.x, a.y)
+        medium_factor = 1.0
+        if env == "land":
+            medium_factor = 1.0
+        elif env == "shallow":
+            medium_factor = 0.82
+        else:
+            medium_factor = 0.65
+
+        if a.habitat == "water" and env == "land":
+            a.alive = False
+            return False
+        if a.habitat == "land" and env == "deep":
+            a.alive = False
+            return False
+
+        # Habitat-dependent acceleration in land/water media.
+        accel_scale = medium_factor
+        if a.habitat == "water" and env in ("shallow", "deep"):
+            accel_scale *= 1.25
+        if a.habitat == "land" and env == "land":
+            accel_scale *= 1.2
+
+        ax = math.cos(a.heading) * a.genes["accel"] * throttle * accel_scale
+        ay = math.sin(a.heading) * a.genes["accel"] * throttle * accel_scale
         a.vx += ax * dt
         a.vy += ay * dt
 
@@ -462,15 +803,19 @@ class Simulation:
         a.y += a.vy * dt
         a.x, a.y = wrap_position(a.x, a.y, self.world_w, self.world_h)
 
-        motion_cost = 0.03 * speed * dt
-        fov_cost = 0.0016 * a.genes["vision_half_angle"] * dt
+        motion_cost = 0.018 * speed * dt
+        fov_cost = 0.0010 * a.genes["vision_half_angle"] * dt
         atk_cost = (a.genes["attack_plant"] * a.genes["attack_animal"] / 1000.0) * dt
-        basal = 0.2 * dt
-        a.energy -= (motion_cost + fov_cost + atk_cost + basal)
+        basal = 0.13 * dt
+        multiplier = 1.0
+        if a.habitat == "amphibious":
+            multiplier = self.cfg.world.amphibious_energy_multiplier
+        # Global tuning: slow down animal energy drain.
+        a.energy -= (motion_cost + fov_cost + atk_cost + basal) * multiplier * self.cfg.world.animal_energy_drain_factor
 
         if a.age >= min(a.lifespan, self.MAX_AGE_SECONDS) or a.energy <= 0:
             a.alive = False
-        return want_attack, want_repro
+        return want_repro
 
     def _attack(self, a: Animal) -> None:
         if a.attack_cd > 0 or not a.alive:
@@ -485,7 +830,7 @@ class Simulation:
         plant_candidates: list[Plant] = []
         animal_candidates: list[Animal] = []
         for p in near_plants:
-            if p.alive:
+            if p.alive and p.dormancy_left <= 0:
                 plant_candidates.append(p)
         for o in near_animals:
             if o is not a and o.alive:
@@ -501,9 +846,6 @@ class Simulation:
             d = math.hypot(dx, dy)
             if d > hit_r:
                 continue
-            rel = (math.atan2(dy, dx) - a.heading + math.pi) % (2 * math.pi) - math.pi
-            if abs(rel) > math.radians(30.0):
-                continue
             if d < best_d:
                 best = e
                 best_d = d
@@ -513,9 +855,6 @@ class Simulation:
                 dx, dy = self._torus_delta(a.x, a.y, e.x, e.y)
                 d = math.hypot(dx, dy)
                 if d > hit_r:
-                    continue
-                rel = (math.atan2(dy, dx) - a.heading + math.pi) % (2 * math.pi) - math.pi
-                if abs(rel) > math.radians(30.0):
                     continue
                 if d < best_d:
                     best = e
@@ -533,22 +872,7 @@ class Simulation:
             best.alive = False
         if a.energy > a.max_energy:
             a.energy = a.max_energy
-        a.attack_cd = a.genes["attack_cooldown"]
-
-    def _has_plant_in_attack_cone(self, a: Animal) -> bool:
-        hit_r = a.radius * 2.0
-        near_plants = self._iter_grid_near(a.x, a.y, hit_r, self._plant_grid, self._cell_size)
-        for p in near_plants:
-            if not p.alive:
-                continue
-            dx, dy = self._torus_delta(a.x, a.y, p.x, p.y)
-            d = math.hypot(dx, dy)
-            if d > hit_r:
-                continue
-            rel = (math.atan2(dy, dx) - a.heading + math.pi) % (2 * math.pi) - math.pi
-            if abs(rel) <= math.radians(30.0):
-                return True
-        return False
+        a.attack_cd = a.genes["attack_cooldown"] * self.cfg.world.attack_cooldown_factor
 
     def _animal_reproduce(self, a: Animal) -> list[Animal]:
         if not self._mature(a):
@@ -616,6 +940,12 @@ class Simulation:
         for p in self.plants:
             if p.alive and p.energy > 0:
                 alive_plants.append(p)
+            else:
+                tx, ty = self._tile_xy(p.x, p.y)
+                self.fertility_grid[ty][tx] = min(
+                    self.fertility_max,
+                    self.fertility_grid[ty][tx] + self.cfg.world.dead_plant_fertility_gain
+                )
         self.plants = alive_plants
 
         alive_animals = []
@@ -623,6 +953,11 @@ class Simulation:
             if a.alive and a.energy > 0 and a.age < min(a.lifespan, self.MAX_AGE_SECONDS):
                 alive_animals.append(a)
             else:
+                tx, ty = self._tile_xy(a.x, a.y)
+                self.fertility_grid[ty][tx] = min(
+                    self.fertility_max,
+                    self.fertility_grid[ty][tx] + self.cfg.world.dead_animal_fertility_gain
+                )
                 if a.age >= min(a.lifespan, self.MAX_AGE_SECONDS):
                     self.death_stats.age += 1
                 else:
@@ -643,6 +978,14 @@ class Simulation:
         self.step_count += 1
         self.sim_time += scaled_dt
 
+        # Land fertility naturally recovers over time.
+        regen = self.cfg.world.fertility_regen_per_sec * scaled_dt
+        if regen > 0:
+            for y in range(self.land_rows):
+                row = self.fertility_grid[y]
+                for x in range(self.land_cols):
+                    row[x] = min(self.fertility_max, row[x] + regen)
+
         self._rebuild_grids()
         self._plant_growth_and_repro(scaled_dt)
         self._rebuild_grids()
@@ -656,12 +999,9 @@ class Simulation:
         for a in list(self.animals):
             if not a.alive:
                 continue
-            want_attack, want_repro = self._animal_control_and_energy(a, scaled_dt)
-            # Herbivore fallback: if plants are in bite cone, force attack even when NN output is weak.
-            if not want_attack and a.genes["attack_plant"] > a.genes["attack_animal"] * 2.0:
-                want_attack = self._has_plant_in_attack_cone(a)
-            if want_attack:
-                self._attack(a)
+            want_repro = self._animal_control_and_energy(a, scaled_dt)
+            # Auto-attack: any target entering attack range triggers attack (subject to cooldown).
+            self._attack(a)
             if want_repro:
                 newborn_animals.extend(self._animal_reproduce(a))
 
@@ -670,6 +1010,15 @@ class Simulation:
 
         self._collisions()
         self._cleanup_dead()
+        # Keep a minimal producer floor to avoid early full ecosystem collapse.
+        min_plants = int(self.cfg.world.max_plants * self.cfg.world.min_plant_floor_ratio)
+        if len(self.plants) < min_plants:
+            need = min(
+                int(self.cfg.world.plant_reseed_per_step),
+                max(0, min_plants - len(self.plants)),
+            )
+            for _ in range(need):
+                self.add_plant()
         self._rebuild_grids()
 
         if self.step_count % self.cfg.telemetry.sample_every_steps == 0:
@@ -677,7 +1026,10 @@ class Simulation:
 
     def _sample_telemetry(self) -> None:
         avg_e = sum(a.energy for a in self.animals) / max(1, len(self.animals))
-        bins = Counter((round(a.genes["max_speed"] / 20), round(a.genes["vision_radius"] / 30), round(a.genes["attack_animal"] / 10)) for a in self.animals)
+        bins = Counter(
+            (a.habitat, round(a.genes["max_speed"] / 20), round(a.genes["vision_radius"] / 30), round(a.genes["attack_animal"] / 10))
+            for a in self.animals
+        )
         self.telemetry.add(
             TelemetryFrame(
                 step=self.step_count,
@@ -725,6 +1077,8 @@ class Simulation:
                     "alive": p.alive,
                     "repro_cd": p.repro_cd,
                     "generation": p.generation,
+                    "habitat": p.habitat,
+                    "dormancy_left": p.dormancy_left,
                 }
                 for p in self.plants
             ],
@@ -747,9 +1101,17 @@ class Simulation:
                     "heading": a.heading,
                     "weights": a.brain_weights,
                     "generation": a.generation,
+                    "habitat": a.habitat,
                 }
                 for a in self.animals
             ],
+            "land": {
+                "tile_size": self.land_tile_size,
+                "cols": self.land_cols,
+                "rows": self.land_rows,
+                "fertility_grid": self.fertility_grid,
+                "water_type_grid": self.water_type_grid,
+            },
         }
         Path(path).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
@@ -789,6 +1151,8 @@ class Simulation:
                     alive=bool(p["alive"]),
                     repro_cd=float(p["repro_cd"]),
                     generation=int(p.get("generation", 0)),
+                    habitat=str(p.get("habitat", "land")),
+                    dormancy_left=float(p.get("dormancy_left", 0.0)),
                 )
             )
 
@@ -813,9 +1177,18 @@ class Simulation:
                 heading=float(a["heading"]),
                 brain_weights=[float(x) for x in a["weights"]],
                 generation=int(a.get("generation", 0)),
+                habitat=str(a.get("habitat", "land")),
             )
             an.lifespan = min(an.lifespan, self.MAX_AGE_SECONDS)
             an.ensure_brain()
             self.animals.append(an)
+
+        land = payload.get("land")
+        if land:
+            self.land_tile_size = int(land.get("tile_size", self.land_tile_size))
+            self.land_cols = int(land.get("cols", self.land_cols))
+            self.land_rows = int(land.get("rows", self.land_rows))
+            self.fertility_grid = [[float(v) for v in row] for row in land.get("fertility_grid", self.fertility_grid)]
+            self.water_type_grid = [[int(v) for v in row] for row in land.get("water_type_grid", self.water_type_grid)]
 
         self._rebuild_grids()

@@ -6,6 +6,8 @@ import json
 import sys
 import tkinter as tk
 from tkinter import filedialog
+from tkinter import simpledialog
+from tkinter import messagebox
 import pygame
 
 from ecosim.config import load_config
@@ -36,6 +38,76 @@ def _pick_file_open(title: str) -> Path | None:
     )
     root.destroy()
     return Path(selected) if selected else None
+
+
+def _pick_spawn_count(title: str, default_value: int = 1) -> int | None:
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    val = simpledialog.askinteger(
+        title=title,
+        prompt="请输入载入数量（>=1）",
+        initialvalue=max(1, int(default_value)),
+        minvalue=1,
+    )
+    root.destroy()
+    return int(val) if val is not None else None
+
+
+def _open_world_settings_dialog(sim: Simulation) -> bool:
+    root = tk.Tk()
+    root.title("世界设置")
+    root.attributes("-topmost", True)
+    root.resizable(False, False)
+
+    fields = [
+        ("肥沃度自然恢复/秒", "fertility_regen_per_sec", sim.cfg.world.fertility_regen_per_sec),
+        ("植物耗肥基准/秒", "plant_fertility_cost_per_sec", sim.cfg.world.plant_fertility_cost_per_sec),
+        ("植物死亡回肥", "dead_plant_fertility_gain", sim.cfg.world.dead_plant_fertility_gain),
+        ("动物死亡回肥", "dead_animal_fertility_gain", sim.cfg.world.dead_animal_fertility_gain),
+        ("植物密度耗肥系数", "plant_density_fertility_factor", sim.cfg.world.plant_density_fertility_factor),
+        ("动物能耗系数", "animal_energy_drain_factor", sim.cfg.world.animal_energy_drain_factor),
+        ("两栖能耗倍率", "amphibious_energy_multiplier", sim.cfg.world.amphibious_energy_multiplier),
+        ("攻击冷却倍率", "attack_cooldown_factor", sim.cfg.world.attack_cooldown_factor),
+        ("植物停滞耗能/秒", "plant_no_growth_energy_drain_per_sec", sim.cfg.world.plant_no_growth_energy_drain_per_sec),
+        ("植物保底比例", "min_plant_floor_ratio", sim.cfg.world.min_plant_floor_ratio),
+        ("每步补种数量", "plant_reseed_per_step", sim.cfg.world.plant_reseed_per_step),
+    ]
+    entries: dict[str, tk.Entry] = {}
+    for i, (label, key, val) in enumerate(fields):
+        tk.Label(root, text=label, anchor="w", width=20).grid(row=i, column=0, padx=8, pady=4, sticky="w")
+        e = tk.Entry(root, width=14)
+        e.insert(0, f"{val:.6g}")
+        e.grid(row=i, column=1, padx=8, pady=4)
+        entries[key] = e
+
+    result = {"ok": False}
+
+    def on_ok() -> None:
+        try:
+            sim.cfg.world.fertility_regen_per_sec = max(0.0, float(entries["fertility_regen_per_sec"].get().strip()))
+            sim.cfg.world.plant_fertility_cost_per_sec = max(0.0, float(entries["plant_fertility_cost_per_sec"].get().strip()))
+            sim.cfg.world.dead_plant_fertility_gain = max(0.0, float(entries["dead_plant_fertility_gain"].get().strip()))
+            sim.cfg.world.dead_animal_fertility_gain = max(0.0, float(entries["dead_animal_fertility_gain"].get().strip()))
+            sim.cfg.world.plant_density_fertility_factor = max(0.0, float(entries["plant_density_fertility_factor"].get().strip()))
+            sim.cfg.world.animal_energy_drain_factor = max(0.0, float(entries["animal_energy_drain_factor"].get().strip()))
+            sim.cfg.world.amphibious_energy_multiplier = max(0.0, float(entries["amphibious_energy_multiplier"].get().strip()))
+            sim.cfg.world.attack_cooldown_factor = max(0.05, float(entries["attack_cooldown_factor"].get().strip()))
+            sim.cfg.world.plant_no_growth_energy_drain_per_sec = max(0.0, float(entries["plant_no_growth_energy_drain_per_sec"].get().strip()))
+            sim.cfg.world.min_plant_floor_ratio = max(0.0, min(1.0, float(entries["min_plant_floor_ratio"].get().strip())))
+            sim.cfg.world.plant_reseed_per_step = max(0, int(float(entries["plant_reseed_per_step"].get().strip())))
+            result["ok"] = True
+            root.destroy()
+        except ValueError:
+            messagebox.showerror("输入错误", "请填写有效数字", parent=root)
+
+    btn_frame = tk.Frame(root)
+    btn_frame.grid(row=len(fields), column=0, columnspan=2, pady=10)
+    tk.Button(btn_frame, text="确定", width=10, command=on_ok).pack(side="left", padx=6)
+    tk.Button(btn_frame, text="取消", width=10, command=root.destroy).pack(side="left", padx=6)
+
+    root.mainloop()
+    return bool(result["ok"])
 
 
 def _run_console_command(sim: Simulation, renderer: Renderer, cmd: str) -> None:
@@ -165,9 +237,17 @@ def run(config_path: str) -> None:
     def do_load_genome_dialog() -> None:
         p = _pick_file_open("载入生物基因组")
         if p:
-            spec = json.loads(p.read_text(encoding="utf-8-sig"))
-            created = sim.spawn_from_genome_spec(spec, None)
-            renderer.append_console_log(f"已载入基因组并生成 {created} 个生物")
+            try:
+                spec = json.loads(p.read_text(encoding="utf-8-sig"))
+                suggested = int(spec.get("count", 1)) if isinstance(spec, dict) else 1
+                count = _pick_spawn_count("载入数量", suggested)
+                if count is None:
+                    renderer.append_console_log("已取消载入数量输入")
+                    return
+                created = sim.spawn_from_genome_spec(spec, count)
+                renderer.append_console_log(f"已载入基因组并生成 {created} 个生物")
+            except Exception as ex:
+                renderer.append_console_log(f"载入基因组失败({p.name}): {ex}")
 
     def do_save_selected_dialog() -> None:
         sid = renderer.selected_id
@@ -280,6 +360,10 @@ def run(config_path: str) -> None:
                             do_load_genome_dialog()
                         elif action == "save_selected":
                             do_save_selected_dialog()
+                        elif action == "world_settings":
+                            changed = _open_world_settings_dialog(sim)
+                            if changed:
+                                renderer.append_console_log("世界设置已更新")
                 elif e.button == 4:
                     zoom_keep_center(sim.control.camera_zoom * 1.08)
                 elif e.button == 5:
@@ -307,6 +391,10 @@ def run(config_path: str) -> None:
                             do_load_genome_dialog()
                         elif action == "save_selected":
                             do_save_selected_dialog()
+                        elif action == "world_settings":
+                            changed = _open_world_settings_dialog(sim)
+                            if changed:
+                                renderer.append_console_log("世界设置已更新")
             elif e.type == pygame.KEYDOWN:
                 if renderer.console_open:
                     if e.key == pygame.K_RETURN:

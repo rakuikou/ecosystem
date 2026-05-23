@@ -1,15 +1,27 @@
 ﻿seed: 42
 light_intensity: 1.0
 world:
-  width: 2683
-  height: 1699
+  width: 4200
+  height: 2600
   logic_hz: 30
   target_fps: 60
-  initial_plants: 120
-  initial_animals: 90
+  initial_plants: 220
+  initial_animals: 160
   max_plants: 1000
   max_animals: 500
   weak_cull: false
+  land_tile_size: 56
+  fertility_regen_per_sec: 0.2
+  plant_fertility_cost_per_sec: 1.4
+  dead_plant_fertility_gain: 4.0
+  dead_animal_fertility_gain: 16.0
+  plant_density_fertility_factor: 0.25
+  animal_energy_drain_factor: 0.72
+  amphibious_energy_multiplier: 1.2
+  attack_cooldown_factor: 1.0
+  plant_no_growth_energy_drain_per_sec: 0.22
+  min_plant_floor_ratio: 0.55
+  plant_reseed_per_step: 4
 plant:
   initial_energy_factor: 0.6
 animal:

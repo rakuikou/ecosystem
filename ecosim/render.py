@@ -7,11 +7,14 @@ from .sim import Simulation
 
 
 class Renderer:
-    BG_TOP = (42, 64, 46)
-    BG_BOTTOM = (74, 96, 70)
+    BG_TOP = (127, 178, 255)
+    BG_BOTTOM = (186, 220, 255)
     HIGHLIGHT = (255, 245, 180)
     PANEL = (28, 44, 34)
     TEXT = (232, 238, 220)
+    LAND_BASE = (95, 140, 80)
+    SHALLOW_BASE = (86, 156, 176)
+    DEEP_BASE = (52, 104, 156)
 
     def __init__(self, cfg: SimulationConfig):
         pygame.init()
@@ -26,6 +29,7 @@ class Renderer:
         self.font = self._create_font(16)
         self.small = self._create_font(13)
         self.tiny = self._create_font(11)
+        self._gen_font_cache: dict[int, pygame.font.Font] = {}
         self.selected_id: int | None = None
         self.series_animals = deque(maxlen=160)
         self.series_plants = deque(maxlen=160)
@@ -60,10 +64,35 @@ class Renderer:
         s = font.render(text, True, color)
         self.surface.blit(s, (x, y))
 
-    def _draw_generation_label(self, x: int, y: int, generation: int, color=(20, 20, 20)) -> None:
+    def _draw_generation_label(
+        self,
+        x: int,
+        y: int,
+        generation: int,
+        color=(0, 0, 0),
+        x_offset: int = 0,
+        y_offset: int = 0,
+        cube_size: int = 8,
+    ) -> None:
         label = str(generation + 1)
-        s = self.tiny.render(label, True, color)
-        rect = s.get_rect(center=(x, y))
+        # Auto-fit font size to the voxel front face so wheel zoom changes text size in real time.
+        max_w = max(8, int(cube_size * 0.9))
+        max_h = max(8, int(cube_size * 0.75))
+        font_size = min(48, max(8, int(cube_size * 0.9)))
+        font = self._gen_font_cache.get(font_size)
+        if font is None:
+            font = self._create_font(font_size)
+            self._gen_font_cache[font_size] = font
+        tw, th = font.size(label)
+        while font_size > 8 and (tw > max_w or th > max_h):
+            font_size -= 1
+            font = self._gen_font_cache.get(font_size)
+            if font is None:
+                font = self._create_font(font_size)
+                self._gen_font_cache[font_size] = font
+            tw, th = font.size(label)
+        s = font.render(label, True, color)
+        rect = s.get_rect(center=(x + x_offset, y + y_offset))
         self.surface.blit(s, rect.topleft)
 
     def world_to_screen(self, sim: Simulation, x: float, y: float) -> tuple[int, int]:
@@ -119,6 +148,85 @@ class Renderer:
         sr = s.get_rect(center=rect.center)
         self.surface.blit(s, sr.topleft)
 
+    def _shade(self, color: tuple[int, int, int], factor: float) -> tuple[int, int, int]:
+        return (
+            max(0, min(255, int(color[0] * factor))),
+            max(0, min(255, int(color[1] * factor))),
+            max(0, min(255, int(color[2] * factor))),
+        )
+
+    def _draw_voxel(self, sx: int, sy: int, size: int, color: tuple[int, int, int], selected: bool = False) -> None:
+        # Fake-isometric voxel: top + right + front faces for a Minecraft-like pixel feel.
+        h = max(3, size // 2)
+        top = [
+            (sx, sy - h),
+            (sx + size, sy - h // 2),
+            (sx, sy),
+            (sx - size, sy - h // 2),
+        ]
+        right = [
+            (sx + size, sy - h // 2),
+            (sx + size, sy + h),
+            (sx, sy + h + h // 2),
+            (sx, sy),
+        ]
+        front = [
+            (sx - size, sy - h // 2),
+            (sx, sy),
+            (sx, sy + h + h // 2),
+            (sx - size, sy + h),
+        ]
+
+        top_c = self._shade(color, 1.15)
+        right_c = self._shade(color, 0.9)
+        front_c = self._shade(color, 0.72)
+
+        pygame.draw.polygon(self.surface, front_c, front)
+        pygame.draw.polygon(self.surface, right_c, right)
+        pygame.draw.polygon(self.surface, top_c, top)
+        edge = (25, 25, 25) if not selected else (255, 245, 180)
+        pygame.draw.polygon(self.surface, edge, top, 1)
+        pygame.draw.polygon(self.surface, edge, right, 1)
+        pygame.draw.polygon(self.surface, edge, front, 1)
+
+    def _draw_block_ground(self, sim: Simulation, world_w: int, world_h: int) -> None:
+        zoom = sim.control.camera_zoom
+        cam_x = sim.control.camera_x
+        cam_y = sim.control.camera_y
+        tile_world = max(8.0, float(getattr(sim, "land_tile_size", 32.0)))
+        tile_px = max(4, int(tile_world * zoom))
+        start_x = -int((cam_x % tile_world) * zoom)
+        start_y = -int((cam_y % tile_world) * zoom)
+        cols = int(getattr(sim, "land_cols", max(1, sim.world_w // tile_world)))
+        rows = int(getattr(sim, "land_rows", max(1, sim.world_h // tile_world)))
+
+        gy = 0
+        for sy in range(start_y - tile_px, world_h + tile_px, tile_px):
+            gx = 0
+            for sx in range(start_x - tile_px, world_w + tile_px, tile_px):
+                world_x = cam_x + (sx / max(1e-6, zoom))
+                world_y = cam_y + (sy / max(1e-6, zoom))
+                tx = int(world_x // tile_world) % cols
+                ty = int(world_y // tile_world) % rows
+
+                wt = sim.water_type_grid[ty][tx] if hasattr(sim, "water_type_grid") else 0
+                fert = sim.fertility_grid[ty][tx] if hasattr(sim, "fertility_grid") else 50.0
+                fert_t = max(0.0, min(1.0, fert / 100.0))
+                if wt == 0:
+                    base = self.LAND_BASE
+                elif wt == 1:
+                    base = self.SHALLOW_BASE
+                else:
+                    base = self.DEEP_BASE
+
+                # Fertility drives brightness; slight checker keeps pixel block texture readable.
+                checker = 1.03 if (gx + gy) % 2 == 0 else 0.97
+                shade = (0.72 + 0.45 * fert_t) * checker
+                c = self._shade(base, shade)
+                pygame.draw.rect(self.surface, c, (sx, sy, tile_px + 1, tile_px + 1))
+                gx += 1
+            gy += 1
+
     def draw(self, sim: Simulation) -> None:
         self.button_rects.clear()
         mouse_pos = pygame.mouse.get_pos()
@@ -131,17 +239,28 @@ class Renderer:
             g = int(self.BG_TOP[1] * (1 - t) + self.BG_BOTTOM[1] * t)
             b = int(self.BG_TOP[2] * (1 - t) + self.BG_BOTTOM[2] * t)
             pygame.draw.line(self.surface, (r, g, b), (0, y), (world_w, y))
+        self._draw_block_ground(sim, world_w, world_h)
 
         for p in sim.plants:
+            if getattr(p, "dormancy_left", 0.0) > 0:
+                continue
             for sx, sy in self._screen_positions(sim, p.x, p.y):
                 if 0 <= sx < world_w and 0 <= sy < world_h:
                     r = max(1, int(p.radius * sim.control.camera_zoom))
                     color = tuple(p.color)
                     if p.hurt_flash_timer > 0 and int(p.hurt_flash_timer * 24) % 2 == 0:
                         color = (255, 255, 255)
-                    pygame.draw.circle(self.surface, color, (sx, sy), r)
+                    self._draw_voxel(sx, sy, max(3, r), color)
                     if r >= 8:
-                        self._draw_generation_label(sx, sy, p.generation, color=(25, 45, 25))
+                        self._draw_generation_label(
+                            sx,
+                            sy,
+                            p.generation,
+                            color=(0, 0, 0),
+                            x_offset=-(max(3, r) // 2),
+                            y_offset=max(2, max(3, r) // 3),
+                            cube_size=max(3, r),
+                        )
 
         for a in sim.animals:
             for sx, sy in self._screen_positions(sim, a.x, a.y):
@@ -152,9 +271,17 @@ class Renderer:
                     if self.selected_id == a.id:
                         color = self.HIGHLIGHT
                     r = max(2, int(a.radius * sim.control.camera_zoom))
-                    pygame.draw.circle(self.surface, color, (sx, sy), r)
+                    self._draw_voxel(sx, sy, max(4, r), color, selected=(self.selected_id == a.id))
                     if r >= 9:
-                        self._draw_generation_label(sx, sy, a.generation, color=(25, 25, 25))
+                        self._draw_generation_label(
+                            sx,
+                            sy,
+                            a.generation,
+                            color=(0, 0, 0),
+                            x_offset=-(max(4, r) // 2),
+                            y_offset=max(2, max(4, r) // 3),
+                            cube_size=max(4, r),
+                        )
 
         pygame.draw.line(self.surface, (60, 68, 76), (world_w, 0), (world_w, world_h), 2)
         pygame.draw.rect(self.surface, self.PANEL, (world_w + 2, 0, 398, world_h))
@@ -182,19 +309,25 @@ class Renderer:
             self._draw_text(f"年龄死亡: {latest.deaths_age}", world_w + 16, 300)
             self._draw_text(f"物种数: {latest.species_count}", world_w + 16, 322)
 
-        self._draw_text("快捷键: 空格暂停 +/-倍速 []光照", world_w + 16, 350, small=True)
-        self._draw_text("WASD移动相机 QE缩放", world_w + 16, 370, small=True)
-        self._draw_text("长按: P/O/T  (存档用右侧按钮)", world_w + 16, 390, small=True)
+        max_animal_gen = max((a.generation for a in sim.animals), default=0) + (1 if sim.animals else 0)
+        max_plant_gen = max((p.generation for p in sim.plants), default=0) + (1 if sim.plants else 0)
+        self._draw_text(f"动物最高代数: {max_animal_gen}", world_w + 16, 346)
+        self._draw_text(f"植物最高代数: {max_plant_gen}", world_w + 16, 368)
 
-        self._draw_button(world_w + 16, 420, 112, 34, "载入生物", "load_genome", mouse_pos)
-        self._draw_button(world_w + 136, 420, 112, 34, "保存存档", "save_world", mouse_pos)
-        self._draw_button(world_w + 256, 420, 112, 34, "读取存档", "load_world", mouse_pos)
-        self._draw_button(world_w + 16, 458, 352, 30, "保存选中生物", "save_selected", mouse_pos)
+        self._draw_text("快捷键: 空格暂停 +/-倍速 []光照", world_w + 16, 394, small=True)
+        self._draw_text("WASD移动相机 QE缩放", world_w + 16, 414, small=True)
+        self._draw_text("长按: P/O/T  (存档用右侧按钮)", world_w + 16, 434, small=True)
 
-        self._draw_series(world_w + 16, 500, 360, 108)
-        self._draw_text("动物 / 植物 / 物种", world_w + 16, 610, small=True)
+        self._draw_button(world_w + 16, 470, 112, 34, "载入生物", "load_genome", mouse_pos)
+        self._draw_button(world_w + 136, 470, 112, 34, "保存存档", "save_world", mouse_pos)
+        self._draw_button(world_w + 256, 470, 112, 34, "读取存档", "load_world", mouse_pos)
+        self._draw_button(world_w + 16, 508, 352, 30, "保存选中生物", "save_selected", mouse_pos)
+        self._draw_button(world_w + 16, 542, 352, 30, "世界设置", "world_settings", mouse_pos)
 
-        self._draw_selected_panel(sim, world_w + 16, 632)
+        self._draw_series(world_w + 16, 580, 360, 108)
+        self._draw_text("动物 / 植物 / 物种", world_w + 16, 690, small=True)
+
+        self._draw_selected_panel(sim, world_w + 16, 712)
         self._draw_console(world_w)
 
         pygame.display.flip()
@@ -269,6 +402,8 @@ class Renderer:
         best = None
         best_d2 = 1e18
         for e in [*sim.animals, *sim.plants]:
+            if getattr(e, "type", "") == "plant" and getattr(e, "dormancy_left", 0.0) > 0:
+                continue
             d2 = sim._dist2_torus(wx, wy, e.x, e.y)
             rr = (e.radius + 4.0) ** 2
             if d2 <= rr and d2 < best_d2:

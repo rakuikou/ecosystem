@@ -1,0 +1,21 @@
+﻿seed: 42
+light_intensity: 1.0
+world:
+  width: 2683
+  height: 1699
+  logic_hz: 30
+  target_fps: 60
+  initial_plants: 120
+  initial_animals: 90
+  max_plants: 1000
+  max_animals: 500
+  weak_cull: false
+plant:
+  initial_energy_factor: 0.6
+animal:
+  initial_energy_factor: 0.7
+genome:
+  mutate_chance: 0.1
+telemetry:
+  sample_every_steps: 6
+  history_limit: 800
